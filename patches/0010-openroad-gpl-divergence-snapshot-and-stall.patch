@@ -1,0 +1,230 @@
+Subject: [PATCH] gpl: catch a divergence that falls between GPL-0323 and
+ GPL-0324, and stop a placement whose overflow has stalled
+
+After a late timing-driven resize, overflow can climb slowly from just
+under 0.2 to just over it while HPWL multiplies (x50 seen on a large
+design). GPL-0323 is shut once overflow is above 0.2, and
+GPL-0324 needs a 0.05 overflow rise within one report together with a
+25% HPWL rise (it missed by 0.01). Nothing reverts to the min-HPWL
+snapshot. Because every iteration with overflow above the routability
+check overflow extends the iteration limit, the run never ends.
+
+GPL-0332: diverged if HPWL has been more than 3x the min-HPWL
+divergence snapshot's for 20 consecutive iterations while overflow is
+no lower than the snapshot's. The reference is cleared whenever the
+snapshot storage is overwritten, at every routability pass, and at
+every kept resize.
+
+GPL-0333: diverged if overflow has set no new minimum in 1000
+iterations. It bounds the run. Its minimum is its own, restarted at
+every routability pass, kept resize and revert, where overflow moves by
+design; minSumOverflow_, and with it GPL-0323, is left as it was.
+
+Both lead to the existing handling: revert to the min-HPWL snapshot and
+finish, or GPL-0307 when no snapshot has been taken.
+
+Not upstreamed. Retires at a bump onto an OpenROAD that carries it.
+
+Both only read state, so a placement where neither fires is unchanged.
+
+diff -ru a/src/gpl/src/nesterovBase.cpp b/src/gpl/src/nesterovBase.cpp
+--- a/src/gpl/src/nesterovBase.cpp	2026-12-17 20:08:44.820513270 +0000
++++ b/src/gpl/src/nesterovBase.cpp	2026-12-17 20:10:45.086560892 +0000
+@@ -4222,6 +4222,27 @@
+   // reset the divergence detect conditions
+   minSumOverflow_ = 1e30;
+   hpwlWithMinSumOverflow_ = 1e30;
++  resetStallGuard();
++}
++
++void NesterovBase::resetStallGuard()
++{
++  stall_min_overflow_ = 1e30;
++  overflow_stall_iters_ = 0;
++}
++
++void NesterovBase::markDivergenceReference()
++{
++  divergence_ref_hpwl_ = prev_hpwl_;
++  divergence_ref_overflow_ = sum_overflow_unscaled_;
++  hpwl_blowup_iters_ = 0;
++}
++
++void NesterovBase::clearDivergenceReference()
++{
++  divergence_ref_hpwl_ = 0;
++  divergence_ref_overflow_ = 0;
++  hpwl_blowup_iters_ = 0;
+ }
+ 
+ float NesterovBase::getPhiCoef(float scaledDiffHpwl) const
+@@ -4367,6 +4388,13 @@
+     minSumOverflow_ = sum_overflow_unscaled_;
+     hpwlWithMinSumOverflow_ = prev_hpwl_;
+   }
++
++  if (sum_overflow_unscaled_ < stall_min_overflow_) {
++    stall_min_overflow_ = sum_overflow_unscaled_;
++    overflow_stall_iters_ = 0;
++  } else {
++    ++overflow_stall_iters_;
++  }
+ }
+ 
+ bool NesterovBase::nesterovUpdateStepLength()
+@@ -4514,6 +4542,11 @@
+   }
+ #endif
+ 
++  // Whatever this snapshot is for, it replaces the one a divergence
++  // reference described. NesterovPlace marks a new reference after saving a
++  // divergence snapshot.
++  clearDivergenceReference();
++
+   // save snapshots for routability-driven
+   snapshotCoordi_ = curCoordi_;
+   snapshotSLPCoordi_ = curSLPCoordi_;
+@@ -4696,6 +4729,59 @@
+     }
+   }
+ 
++  // Sustained blow-up against the divergence snapshot.
++  //
++  // The two tests above compare against fixed overflow thresholds and
++  // consecutive samples. A divergence whose overflow climbs slowly from just
++  // under 0.2 to just over it, while HPWL multiplies, passes between them:
++  // GPL-0323 is shut once overflow is above 0.2, and GPL-0324 needs a 0.05
++  // overflow rise within one report. This test needs neither. Relative to the
++  // min-HPWL snapshot, HPWL has grown by a large factor while overflow has not
++  // improved on the snapshot's, and has stayed so for a while. The normal
++  // descent grows HPWL only while overflow falls, so it does not fire there.
++  if (!isDiverged_ && divergence_ref_hpwl_ > 0) {
++    const double hpwl_blowup_factor = 3.0;
++    const int hpwl_blowup_window = 20;
++    if (static_cast<double>(prev_hpwl_)
++            > hpwl_blowup_factor * static_cast<double>(divergence_ref_hpwl_)
++        && sum_overflow_unscaled_ >= divergence_ref_overflow_) {
++      ++hpwl_blowup_iters_;
++    } else {
++      hpwl_blowup_iters_ = 0;
++    }
++    if (hpwl_blowup_iters_ >= hpwl_blowup_window) {
++      isDiverged_ = true;
++      log_->warn(GPL,
++                 332,
++                 "Divergence detected against the snapshot: HPWL is {:.2f}x "
++                 "the snapshot's for {} iterations, overflow {:g} not below "
++                 "the snapshot's {:g}.",
++                 static_cast<double>(prev_hpwl_)
++                     / static_cast<double>(divergence_ref_hpwl_),
++                 hpwl_blowup_iters_,
++                 sum_overflow_unscaled_,
++                 divergence_ref_overflow_);
++    }
++  }
++
++  // Stall guard. Overflow that sets no new minimum for this many iterations
++  // is not converging. Without this, a run whose overflow hovers above the
++  // routability check overflow never ends: every such iteration extends the
++  // iteration limit.
++  if (!isDiverged_) {
++    const int overflow_stall_window = 1000;
++    if (overflow_stall_iters_ >= overflow_stall_window) {
++      isDiverged_ = true;
++      log_->warn(GPL,
++                 333,
++                 "Placement stalled: overflow has set no new minimum ({:g}) "
++                 "in {} iterations; it is now {:g}.",
++                 stall_min_overflow_,
++                 overflow_stall_iters_,
++                 sum_overflow_unscaled_);
++    }
++  }
++
+   return isDiverged_;
+ }
+ 
+@@ -4732,6 +4818,8 @@
+ #endif
+ 
+   isDiverged_ = false;
++  hpwl_blowup_iters_ = 0;
++  resetStallGuard();
+ 
+   // A revert moves overflow and HPWL discontinuously, so the reported values
+   // carried over from before it describe a placement that no longer exists.
+diff -ru a/src/gpl/src/nesterovBase.h b/src/gpl/src/nesterovBase.h
+--- a/src/gpl/src/nesterovBase.h	2026-12-17 20:08:44.820513270 +0000
++++ b/src/gpl/src/nesterovBase.h	2026-12-17 20:10:45.080560740 +0000
+@@ -1281,6 +1281,16 @@
+ 
+   void resetMinSumOverflow();
+ 
++  // Divergence reference: the HPWL and overflow of the min-HPWL divergence
++  // snapshot just saved. checkDivergence() compares against it (GPL-0332).
++  // saveSnapshot() clears it, so it only holds while the snapshot storage
++  // still contains the divergence snapshot it describes.
++  void markDivergenceReference();
++  void clearDivergenceReference();
++  // Restart the stall guard (GPL-0333): at every routability pass and kept
++  // resize, where overflow moves by design rather than by the descent.
++  void resetStallGuard();
++
+   bool isDiverged() const { return isDiverged_; }
+ 
+   void createCbkGCell(odb::dbInst* db_inst, size_t stor_index);
+@@ -1504,6 +1514,18 @@
+ 
+   float minSumOverflow_ = 1e30;
+   float hpwlWithMinSumOverflow_ = 1e30;
++
++  // See markDivergenceReference(). 0 means no reference.
++  int64_t divergence_ref_hpwl_ = 0;
++  float divergence_ref_overflow_ = 0;
++  // Consecutive iterations with HPWL far above the reference while overflow
++  // is no better than at the reference.
++  int hpwl_blowup_iters_ = 0;
++  // Stall guard: the lowest overflow since the last reset, and iterations
++  // since it last improved. Kept apart from minSumOverflow_ so that resetting
++  // it leaves GPL-0323 as it was.
++  float stall_min_overflow_ = 1e30;
++  int overflow_stall_iters_ = 0;
+   int iter_ = 0;
+   bool isConverged_ = false;
+   bool reprint_iter_header_ = false;
+diff -ru a/src/gpl/src/nesterovPlace.cpp b/src/gpl/src/nesterovPlace.cpp
+--- a/src/gpl/src/nesterovPlace.cpp	2026-12-17 20:08:44.820513270 +0000
++++ b/src/gpl/src/nesterovPlace.cpp	2026-12-17 20:10:45.087560918 +0000
+@@ -564,6 +564,13 @@
+         nesterov->checkConsistency();
+       }
+ 
++      // The resize changed the design: a reference taken before it no longer
++      // describes this one. A new one is marked with the next snapshot.
++      for (auto& nb : nbVec_) {
++        nb->clearDivergenceReference();
++        nb->resetStallGuard();
++      }
++
+       // update snapshot after non-virtual TD
+       int64_t hpwl = nbc_->getHpwl();
+       if (average_overflow_unscaled_ <= 0.25) {
+@@ -605,6 +612,7 @@
+       diverge_snapshot_WlCoefY = wireLengthCoefY_;
+       for (auto& nb : nbVec_) {
+         nb->saveSnapshot();
++        nb->markDivergenceReference();
+       }
+       is_diverge_snapshot_saved = true;
+     }
+@@ -814,6 +822,10 @@
+     // GPL-0307. Start the search for a minimum over on the new design.
+     min_hpwl_ = std::numeric_limits<int64_t>::max();
+     is_min_hpwl_ = false;
++    for (auto& nb : nbVec_) {
++      nb->clearDivergenceReference();
++      nb->resetStallGuard();
++    }
+ 
+     if (graphics_ && graphics_->enabled()) {
+       graphics_->addRoutabilityIter(iter, isRevertInitNeeded);
